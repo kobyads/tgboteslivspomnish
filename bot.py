@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from activity import Activity, EVENTS_PER_PAGE, USERS_PER_PAGE
+from personal import PAGE_SIZE, Personal, parse_story, parse_task
 
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +27,7 @@ TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+\Z")
 USERNAME = re.compile(r"[A-Za-z0-9_]{5,32}\Z")
 BACK = ("← К главам", "menu")
 ADMIN_CALLBACK = re.compile(r"admin:(?:list:([0-9]{1,6})|user:([0-9]{1,16}):([0-9]{1,6}))\Z")
+TASK_CALLBACK = re.compile(r"task:(list|open|done|photo):([0-9]{1,19})\Z")
 ACTIVITY_NOTICE = "Бот сохраняет действия в главах. Подробнее — /privacy."
 
 
@@ -212,13 +214,29 @@ def button(label, data):
     return {"text": label, "callback_data": data}
 
 
+def valid_id(value):
+    return bool(re.fullmatch(r"[0-9]{1,16}", value)) and 0 < int(value) < 2**52
+
+
+def page_buttons(prefix, page, has_next):
+    buttons = []
+    if page:
+        buttons.append(button("← Предыдущая", f"{prefix}:{page - 1}"))
+    if has_next and page < 999999:
+        buttons.append(button("Следующая →", f"{prefix}:{page + 1}"))
+    return [buttons] if buttons else []
+
+
 class Bot:
-    def __init__(self, api, stories, access, admin_ids=()):
+    def __init__(self, api, stories, access, admin_ids=(), username=""):
         self.api = api
-        self.stories = stories
         self.access = access
         self.admin_ids = frozenset(admin_ids)
         self.activity = Activity(access.db) if self.admin_ids else None
+        self.personal = Personal(access)
+        self.stories = {**stories, **self.personal.stories()}
+        self.username = username
+        self.drafts = {}
 
     def show(self, chat, text, rows, message=None):
         keyboard = {"inline_keyboard": rows}
@@ -241,6 +259,8 @@ class Bot:
         rows = [[button(self.stories[route]["title"], f"{route}|menu")] for route in routes]
         if "demo" in self.stories:
             rows.append([button("Открыть пример", "demo|menu")])
+        if self.personal.user_tasks(user):
+            rows.append([button("Мои задания", "task:list:0")])
         if unavailable:
             text = "Эта ссылка недоступна. Новый личный раздел можно открыть по приглашению."
         elif routes or choose:
@@ -254,7 +274,10 @@ class Bot:
     def admin(self, chat, user_id=None, page=0, message=None):
         if user_id is None:
             users = self.activity.users(page)
-            rows = []
+            rows = [
+                [button("Создать личную историю", "author:new")],
+                [button("Мои истории", "author:list:0")],
+            ]
             for uid, name, username in users[:USERS_PER_PAGE]:
                 label = f"{name} · @{username}" if name and username else name or (f"@{username}" if username else str(uid))
                 rows.append([button(label[:64], f"admin:user:{uid}:0")])
@@ -277,14 +300,197 @@ class Bot:
             has_next = len(events) > EVENTS_PER_PAGE
             page_key = f"admin:user:{user_id}"
             rows = [[button("← К списку", "admin:list:0")]]
-        pager = []
-        if page:
-            pager.append(button("← Предыдущая", f"{page_key}:{page - 1}"))
-        if has_next and page < 999999:
-            pager.append(button("Следующая →", f"{page_key}:{page + 1}"))
-        if pager:
-            rows.append(pager)
+            rows.insert(0, [button("Создать историю для этого человека", f"author:new:{user_id}")])
+        rows.extend(page_buttons(page_key, page, has_next))
         self.show(chat, text, rows, message)
+
+    def author_action(self, user, data, message):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        value = parts[2] if len(parts) == 3 else ""
+        if action == "new":
+            if value and not valid_id(value):
+                return
+            self.drafts[user] = ("story", int(value)) if value else ("recipient", None)
+            text = self.story_prompt() if value else (
+                "Пришли числовой Telegram ID получателя. Его можно узнать командой /id. "
+                "Если ID пока неизвестен, пришли знак минус. Тогда история закрепится "
+                "за первым аккаунтом, который откроет ссылку.\n\n/cancel — отмена."
+            )
+            self.show(user, text, [], message)
+        elif action == "list" and re.fullmatch(r"[0-9]{1,6}", value):
+            page = int(value)
+            stories = self.personal.owned(user, page)
+            rows = [[button(self.stories[route]["title"], f"author:view:{route}")]
+                    for route, in stories[:PAGE_SIZE]]
+            rows.extend(page_buttons("author:list", page, len(stories) > PAGE_SIZE))
+            rows.append([button("← Админка", "admin:list:0")])
+            self.show(user, "Мои личные истории" if stories else "На этой странице историй нет.", rows, message)
+        elif action in ("view", "assign") and value:
+            detail = self.personal.detail(value)
+            if not detail or detail[0] != user:
+                self.show(user, "Эта история недоступна.", [], message)
+                return
+            if action == "assign":
+                self.drafts[user] = ("task", value)
+                self.show(user, "Пришли срок в днях первой строкой, затем текст задания. "
+                          "Следующее сообщение сохраню и отправлю получателю после активации ссылки.\n\n"
+                          "14\nСходи на рыбалку и сделай пару фото для себя. Если захочешь, пришли мне одно.\n\n"
+                          "/cancel — отмена.", [], message)
+            else:
+                self.author_story(user, value, message)
+
+    @staticmethod
+    def story_prompt():
+        return (
+            "Пришли историю одним сообщением. Первая строка — название, под ней вступление. "
+            "Затем через пустую строку — название и текст каждой главы. Например\n\n"
+            "Наши истории\nТут собрал то, что мне напоминает о тебе.\n\n"
+            "С чего всё началось\nПомнишь тот термос?\n\n"
+            "Рыбалка\nВ следующий раз ты выбираешь место.\n\n"
+            "/cancel — отмена."
+        )
+
+    def author_story(self, user, route, message=None):
+        _, invite, intended, claimed = self.personal.detail(route)
+        link = f"https://t.me/{self.username}?start={invite}"
+        status = f"Открыта аккаунтом {claimed}" if claimed else (
+            f"Ссылка привязана к Telegram ID {intended}" if intended else "Ссылку ещё никто не активировал"
+        )
+        self.show(user, f'{self.stories[route]["title"]}\n{status}\n\nСсылка для получателя\n{link}', [
+            [button("Добавить задание", f"author:assign:{route}")],
+            [button("← Мои истории", "author:list:0")],
+        ], message)
+
+    def author_text(self, user, sender, text):
+        step, value = self.drafts[user]
+        try:
+            if step == "recipient":
+                if text.strip() != "-" and not valid_id(text.strip()):
+                    raise ValueError("Пришли числовой Telegram ID или знак минус.")
+                self.drafts[user] = ("story", None if text.strip() == "-" else int(text.strip()))
+                self.show(user, self.story_prompt(), [])
+                return
+            if step == "story":
+                story = parse_story(text)
+            else:
+                days, body = parse_task(text)
+        except ValueError as error:
+            self.show(user, f"{error}\n\nПопробуй ещё раз или отправь /cancel.", [])
+            return
+
+        self.drafts.pop(user)
+        if step == "story":
+            route = self.personal.create(user, value, story)
+            self.stories[route] = story
+            if value is not None and self.activity.profile(value):
+                self.personal.activate_known(value)
+            self.author_story(user, route)
+            return
+        author = (sender.get("first_name") or "Автор истории").strip()[:64]
+        task_id = self.personal.add_task(value, author, body, days)
+        recipient = self.personal.detail(value)[3]
+        if recipient is None:
+            status = "Задание сохранено. Бот покажет его, когда человек активирует ссылку."
+        elif self.deliver_task(recipient, task_id):
+            status = "Задание отправлено."
+        else:
+            status = "Доставить уведомление сейчас не удалось. Задание доступно получателю в /tasks."
+        self.show(user, status, [[button("← К истории", f"author:view:{value}")]])
+
+    def pending_tasks(self, user):
+        for task_id, _, _ in self.personal.user_tasks(user, pending=True)[:PAGE_SIZE]:
+            if not self.deliver_task(user, task_id):
+                break
+
+    def deliver_task(self, user, task_id):
+        try:
+            self.task_view(user, task_id)
+        except TelegramError:
+            return False
+        self.personal.notified(task_id)
+        return True
+
+    def list_tasks(self, user, page=0, message=None):
+        tasks = self.personal.user_tasks(user, page)
+        rows = [[button(("✓ " if done else "") + " ".join(body.split())[:55], f"task:open:{task_id}")]
+                for task_id, body, done in tasks[:PAGE_SIZE]]
+        rows.extend(page_buttons("task:list", page, len(tasks) > PAGE_SIZE))
+        rows.append([button("← К историям", "home")])
+        self.show(user, "Мои задания" if tasks else "На этой странице заданий нет.", rows, message)
+
+    def task_view(self, user, task_id, message=None):
+        route, _, author, body, days, due, completed = self.personal.task(task_id)
+        if due is None:
+            self.personal.due(task_id, days)
+            due = self.personal.task(task_id)[5]
+        date = f"{due[8:10]}.{due[5:7]}.{due[:4]} {due[11:16]}"
+        text = f'Задание от {author} · {self.stories[route]["title"]}\n\n{body}\n\nСрок до {date} UTC'
+        rows = [[button("📷 Отправить фото автору", f"task:photo:{task_id}")]]
+        if completed:
+            text += "\n✓ Отмечено как выполненное"
+        else:
+            rows.append([button("Готово", f"task:done:{task_id}"),
+                         button("Оставлю фото себе", f"task:done:{task_id}")])
+        rows.append([button("Мои задания", "task:list:0")])
+        self.show(user, text, rows, message)
+
+    def task_action(self, query, user, data, message):
+        match = TASK_CALLBACK.fullmatch(data)
+        if not match:
+            self.ack(query)
+            return
+        action, raw_id = match.groups()
+        number = int(raw_id)
+        if action == "list" and number <= 999999:
+            self.ack(query)
+            self.list_tasks(user, number, message)
+            return
+        task = self.personal.task(number) if 0 < number < 2**63 else None
+        if not task or task[0] not in self.access.routes(user):
+            self.ack(query, text="Это задание недоступно.")
+            return
+        self.ack(query)
+        if action == "photo":
+            if task[1] not in self.admin_ids:
+                self.show(user, "Автор сейчас не может получить фото.", [])
+                return
+            prompt = self.api.call(
+                "sendMessage", chat_id=user,
+                text=f"Пришли фото ответом на это сообщение, чтобы отправить его автору ({task[2]}). "
+                     "Можешь ответить несколько раз или закрыть запрос.",
+                reply_markup={"force_reply": True}, protect_content=True,
+            )
+            self.personal.request_photo(user, prompt["message_id"], number)
+        elif action in ("open", "done"):
+            if action == "done":
+                self.personal.complete(number)
+            self.task_view(user, number, message)
+            return "Выполнил задание" if action == "done" else "Открыл задание"
+
+    def share_photo(self, message):
+        user = message["from"]["id"]
+        message_id = message["message_id"]
+        reply = message.get("reply_to_message") or {}
+        task_id = self.personal.photo_task(user, reply.get("message_id"))
+        if task_id is None:
+            return
+        task = self.personal.task(task_id)
+        if not task or task[0] not in self.access.routes(user) or task[1] not in self.admin_ids:
+            self.show(user, "Это задание недоступно для отправки фото.", [])
+            return
+        sender = message["from"]
+        name = " ".join((sender.get("first_name") or "").split())[:64]
+        caption = f"Фото от {name or 'получателя'} · Telegram ID {user}\n{task[3][:200]}"
+        if not self.personal.photo_shared(user, message_id):
+            try:
+                self.api.call("sendPhoto", chat_id=task[1], photo=message["photo"][-1]["file_id"], caption=caption)
+            except TelegramError:
+                self.show(user, "Фото не удалось отправить. Попробуй чуть позже.", [])
+                return
+            self.personal.mark_photo_shared(user, message_id)
+        self.show(user, "Фото отправлено автору.", [[button("К заданию", f"task:open:{task_id}")]])
+        return "Отправил фото к заданию"
 
     def navigate(self, chat, route, action, index=None, choice=None, message=None):
         story = self.stories[route]
@@ -296,6 +502,8 @@ class Bot:
 
         if action == "menu":
             rows = [[key(card["title"], "open", i)] for i, card in enumerate(cards)]
+            if self.personal.user_tasks(chat):
+                rows.append([button("Мои задания", "task:list:0")])
             rows.append([button("← Все истории", "home")])
             text = f'{story["title"]}\n\n{story["intro"]}'
             if self.activity:
@@ -391,10 +599,26 @@ class Bot:
         if chat["type"] != "private":
             return
         user = message["from"]["id"]
-        parts = (message.get("text") or "").split(maxsplit=1)
+        if message.get("photo"):
+            return self.share_photo(message)
+        text = message.get("text") or ""
+        parts = text.split(maxsplit=1)
         if not parts:
             return
         command = parts[0].split("@", 1)[0].lower()
+        if command in ("/start", "/menu", "/tasks"):
+            self.personal.activate_known(user)
+        if command == "/cancel" and user in self.drafts:
+            self.drafts.pop(user)
+            self.show(chat["id"], "Черновик отменён.", [[button("Админка", "admin:list:0")]])
+            return
+        if user in self.drafts and user in self.admin_ids and not command.startswith("/"):
+            self.author_text(user, message["from"], text)
+            return
+        if command == "/tasks":
+            self.pending_tasks(user)
+            self.list_tasks(user)
+            return
         if command == "/id":
             self.show(chat["id"], f"Твой Telegram ID — {user}", [])
             return
@@ -406,6 +630,7 @@ class Bot:
             return
         if command == "/privacy":
             text = "Бот сохраняет доступ к личным историям по Telegram ID."
+            text += " Фото из задания отправляется автору только после кнопки «Отправить фото» и ответа на сообщение бота."
             if self.activity:
                 text += (
                     " Владелец также видит имя, username, время и действия в главах. "
@@ -419,12 +644,15 @@ class Bot:
             route = self.access.claim(token, user) if INVITE.fullmatch(token) else None
             if route in self.stories:
                 self.navigate(chat["id"], route, "menu")
+                self.pending_tasks(user)
                 return f'Запустил бота по приглашению · {self.stories[route]["title"]}'
             else:
                 self.home(chat["id"], user, unavailable=True)
+                self.pending_tasks(user)
             return "Запустил бота"
         elif command in ("/start", "/menu"):
             self.home(chat["id"], user)
+            self.pending_tasks(user)
             return "Запустил бота" if command == "/start" else "Открыл меню"
         elif command == "/demo" and "demo" in self.stories:
             return self.navigate(chat["id"], "demo", "menu")
@@ -437,6 +665,15 @@ class Bot:
             return
         user = query["from"]["id"]
         data = query.get("data") or ""
+        if data.startswith("author:"):
+            if user not in self.admin_ids:
+                self.ack(query, text="Админка недоступна.")
+                return
+            self.ack(query)
+            self.author_action(user, data, msg["message_id"])
+            return
+        if data.startswith("task:"):
+            return self.task_action(query, user, data, msg["message_id"])
         if data.startswith("admin:"):
             if user not in self.admin_ids:
                 self.ack(query, text="Админка недоступна.")
@@ -538,7 +775,7 @@ def main():
         api = Telegram(token)
         user = api.call("getMe")
         print(f'Бот запущен: https://t.me/{user["username"]}', flush=True)
-        Bot(api, stories, Access(args.db), args.admin_id).run()
+        Bot(api, stories, Access(args.db), args.admin_id, user["username"]).run()
     except KeyboardInterrupt:
         print("\nБот остановлен.")
     except (ValueError, OSError, sqlite3.Error) as error:
