@@ -16,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from activity import Activity, EVENTS_PER_PAGE, USERS_PER_PAGE
+
 
 ROOT = Path(__file__).resolve().parent
 ROUTE_ID = re.compile(r"[a-z0-9_-]{1,28}\Z")
@@ -23,6 +25,8 @@ INVITE = re.compile(r"[A-Za-z0-9_-]{24}\Z")
 TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+\Z")
 USERNAME = re.compile(r"[A-Za-z0-9_]{5,32}\Z")
 BACK = ("← К главам", "menu")
+ADMIN_CALLBACK = re.compile(r"admin:(?:list:([0-9]{1,6})|user:([0-9]{1,16}):([0-9]{1,6}))\Z")
+ACTIVITY_NOTICE = "Бот сохраняет действия в главах. Подробнее — /privacy."
 
 
 class TelegramError(Exception):
@@ -209,10 +213,12 @@ def button(label, data):
 
 
 class Bot:
-    def __init__(self, api, stories, access):
+    def __init__(self, api, stories, access, admin_ids=()):
         self.api = api
         self.stories = stories
         self.access = access
+        self.admin_ids = frozenset(admin_ids)
+        self.activity = Activity(access.db) if self.admin_ids else None
 
     def show(self, chat, text, rows, message=None):
         keyboard = {"inline_keyboard": rows}
@@ -241,6 +247,43 @@ class Bot:
             text = "Какую историю открыть?"
         else:
             text = "Здесь хранятся личные истории. Открой свою ссылку-приглашение или загляни в пример."
+        if self.activity:
+            text += f"\n\n{ACTIVITY_NOTICE}"
+        self.show(chat, text, rows, message)
+
+    def admin(self, chat, user_id=None, page=0, message=None):
+        if user_id is None:
+            users = self.activity.users(page)
+            rows = []
+            for uid, name, username in users[:USERS_PER_PAGE]:
+                label = f"{name} · @{username}" if name and username else name or (f"@{username}" if username else str(uid))
+                rows.append([button(label[:64], f"admin:user:{uid}:0")])
+            text = f"Пользователи · страница {page + 1}"
+            if not users:
+                text += "\n\nЗаписей пока нет."
+            has_next = len(users) > USERS_PER_PAGE
+            page_key = "admin:list"
+        else:
+            profile = self.activity.profile(user_id)
+            if profile is None:
+                self.show(chat, "Пользователь не найден.", [[button("← К списку", "admin:list:0")]], message)
+                return
+            name, username, first_seen = profile
+            identity = f"{name or 'Без имени'}" + (f" · @{username}" if username else "")
+            events = self.activity.events(user_id, page)
+            lines = [f"{date[:16]}  {action}" for action, date in events[:EVENTS_PER_PAGE]]
+            text = f"{identity}\nTelegram ID {user_id}\nПервый визит {first_seen[:16]} UTC"
+            text += f"\n\nДействия · страница {page + 1} · UTC\n" + ("\n".join(lines) or "Записей нет.")
+            has_next = len(events) > EVENTS_PER_PAGE
+            page_key = f"admin:user:{user_id}"
+            rows = [[button("← К списку", "admin:list:0")]]
+        pager = []
+        if page:
+            pager.append(button("← Предыдущая", f"{page_key}:{page - 1}"))
+        if has_next and page < 999999:
+            pager.append(button("Следующая →", f"{page_key}:{page + 1}"))
+        if pager:
+            rows.append(pager)
         self.show(chat, text, rows, message)
 
     def navigate(self, chat, route, action, index=None, choice=None, message=None):
@@ -254,13 +297,17 @@ class Bot:
         if action == "menu":
             rows = [[key(card["title"], "open", i)] for i, card in enumerate(cards)]
             rows.append([button("← Все истории", "home")])
-            self.show(chat, f'{story["title"]}\n\n{story["intro"]}', rows, message)
-            return
+            text = f'{story["title"]}\n\n{story["intro"]}'
+            if self.activity:
+                text += f"\n\n{ACTIVITY_NOTICE}"
+            self.show(chat, text, rows, message)
+            return f'Открыл историю · {story["title"]}'
         if index is None or not 0 <= index < len(cards):
             return
         card = cards[index]
         riddle = card.get("riddle")
         reflection = card.get("reflection")
+        chapter = f'{story["title"]} / {card["title"]}'
 
         if action in ("audio", "photo"):
             try:
@@ -268,8 +315,10 @@ class Bot:
                     audio = card["audio"]
                     self.api.call("sendAudio", chat_id=chat, title=audio["title"], protect_content=True,
                                   upload=("audio", audio["file"]))
+                    return f"Открыл музыку · {chapter}"
                 if action == "photo" and "photo" in card:
                     self.api.call("sendPhoto", chat_id=chat, protect_content=True, upload=("photo", card["photo"]))
+                    return f"Открыл фото · {chapter}"
             except OSError:
                 self.api.call("sendMessage", chat_id=chat, text="Это вложение сейчас недоступно.")
             except TelegramError as error:
@@ -289,14 +338,15 @@ class Bot:
                 note = riddle["choices"][choice]["reply"]
                 if choice == riddle["answer"]:
                     self.card(chat, route, index, card, key, message, prefix=note)
-                    return
+                    return f"Решил загадку · {chapter}"
             text = "\n\n".join(filter(None, (card["title"], riddle["teaser"], riddle["prompt"], note)))
             rows = [[key(option["label"], "answer", index, i)] for i, option in enumerate(riddle["choices"])]
             if action != "hint":
                 rows.append([key("💡 Подсказка", "hint", index)])
             rows.append([key("Пропустить и открыть", "reveal", index)])
             self.show(chat, text, rows + [back], message)
-            return
+            descriptions = {"open": "Открыл загадку", "hint": "Взял подсказку", "answer": "Попробовал решить загадку"}
+            return f"{descriptions[action]} · {chapter}"
 
         if action == "reflect" and reflection:
             text = reflection["prompt"]
@@ -307,10 +357,18 @@ class Bot:
             rows = [[key(option["label"], "reflect", index, i)]
                     for i, option in enumerate(reflection["choices"])] if choice is None else []
             label = "Пропустить вопрос" if choice is None else "← К письму"
-            self.show(chat, text, rows + [[key(label, "reveal", index)], back], message)
-            return
-        if action in ("open", "reveal"):
+            target = "skip_reflection" if choice is None else "reveal"
+            self.show(chat, text, rows + [[key(label, target, index)], back], message)
+            event = "Открыл финальный вопрос" if choice is None else "Выбрал финал"
+            return f"{event} · {chapter}"
+        if action in ("open", "reveal") or (action == "skip_reflection" and reflection):
             self.card(chat, route, index, card, key, message)
+            event = "Открыл главу"
+            if action == "reveal" and riddle:
+                event = "Пропустил загадку"
+            elif action == "skip_reflection":
+                event = "Пропустил финальный вопрос"
+            return f"{event} · {chapter}"
 
     def card(self, chat, route, index, card, key, message, *, prefix=""):
         rows = []
@@ -337,17 +395,39 @@ class Bot:
         if not parts:
             return
         command = parts[0].split("@", 1)[0].lower()
+        if command == "/id":
+            self.show(chat["id"], f"Твой Telegram ID — {user}", [])
+            return
+        if command == "/admin":
+            if user in self.admin_ids:
+                self.admin(chat["id"])
+            else:
+                self.show(chat["id"], "Админка недоступна.", [])
+            return
+        if command == "/privacy":
+            text = "Бот сохраняет доступ к личным историям по Telegram ID."
+            if self.activity:
+                text += (
+                    " Владелец также видит имя, username, время и действия в главах. "
+                    "Текст сообщений, выбранные варианты ответов и переходы по внешним ссылкам "
+                    "в журнале не сохраняются."
+                )
+            self.show(chat["id"], text, [])
+            return
         if command == "/start" and len(parts) == 2:
             token = parts[1].strip()
             route = self.access.claim(token, user) if INVITE.fullmatch(token) else None
             if route in self.stories:
                 self.navigate(chat["id"], route, "menu")
+                return f'Запустил бота по приглашению · {self.stories[route]["title"]}'
             else:
                 self.home(chat["id"], user, unavailable=True)
+            return "Запустил бота"
         elif command in ("/start", "/menu"):
             self.home(chat["id"], user)
+            return "Запустил бота" if command == "/start" else "Открыл меню"
         elif command == "/demo" and "demo" in self.stories:
-            self.navigate(chat["id"], "demo", "menu")
+            return self.navigate(chat["id"], "demo", "menu")
 
     def on_callback(self, query):
         msg = query.get("message", {})
@@ -357,6 +437,19 @@ class Bot:
             return
         user = query["from"]["id"]
         data = query.get("data") or ""
+        if data.startswith("admin:"):
+            if user not in self.admin_ids:
+                self.ack(query, text="Админка недоступна.")
+                return
+            match = ADMIN_CALLBACK.fullmatch(data)
+            self.ack(query)
+            if match:
+                list_page, profile_user, event_page = match.groups()
+                if list_page is not None:
+                    self.admin(chat["id"], page=int(list_page), message=msg["message_id"])
+                else:
+                    self.admin(chat["id"], int(profile_user), int(event_page), msg["message_id"])
+            return
         if data == "home":
             self.ack(query)
             self.home(chat["id"], user, msg["message_id"], choose=True)
@@ -370,7 +463,7 @@ class Bot:
         if not 2 <= len(parts) <= 4 or any(not part.isascii() or not part.isdigit() or len(part) > 2 for part in parts[2:]):
             return
         index, choice = ([int(part) for part in parts[2:]] + [None, None])[:2]
-        self.navigate(chat["id"], route, parts[1], index, choice, msg["message_id"])
+        return self.navigate(chat["id"], route, parts[1], index, choice, msg["message_id"])
 
     def ack(self, query, **fields):
         try:
@@ -380,10 +473,13 @@ class Bot:
                 raise
 
     def update(self, update):
-        if "message" in update:
-            self.on_message(update["message"])
-        if "callback_query" in update:
-            self.on_callback(update["callback_query"])
+        for field, handler in (("message", self.on_message), ("callback_query", self.on_callback)):
+            if field in update:
+                payload = update[field]
+                event = handler(payload)
+                if event and self.activity:
+                    self.activity.record(payload["from"], update["update_id"], event)
+                return
 
     def run(self):
         offset = 0
@@ -417,7 +513,8 @@ def main():
     parser.add_argument("--db", type=Path, default=ROOT / "access.sqlite3")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="проверить файл историй и вложения")
-    commands.add_parser("run", help="запустить бота")
+    run = commands.add_parser("run", help="запустить бота")
+    run.add_argument("--admin-id", type=int, action="append", default=[], help="Telegram ID администратора")
     invite = commands.add_parser("invite", help="создать одноразовую ссылку на личную историю")
     invite.add_argument("route", help="ID раздела из stories.json")
     invite.add_argument("--username", help="имя бота без @")
@@ -436,11 +533,12 @@ def main():
             token = Access(args.db).create(args.route, args.user_id)
             print(f"https://t.me/{username}?start={token}")
             return
+        require(all(0 < uid < 2**52 for uid in args.admin_id), "Введите действительный Telegram ID администратора.")
         token = os.environ.get("BOT_TOKEN") or getpass.getpass("Токен от BotFather (ввод скрыт): ")
         api = Telegram(token)
         user = api.call("getMe")
         print(f'Бот запущен: https://t.me/{user["username"]}', flush=True)
-        Bot(api, stories, Access(args.db)).run()
+        Bot(api, stories, Access(args.db), args.admin_id).run()
     except KeyboardInterrupt:
         print("\nБот остановлен.")
     except (ValueError, OSError, sqlite3.Error) as error:
