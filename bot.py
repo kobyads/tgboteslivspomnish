@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 from activity import Activity, EVENTS_PER_PAGE, USERS_PER_PAGE
 from personal import PAGE_SIZE, Personal, parse_story, parse_task
+from pilot import Pilot, key as pilot_key
 
 
 ROOT = Path(__file__).resolve().parent
@@ -228,28 +229,31 @@ def page_buttons(prefix, page, has_next):
 
 
 class Bot:
-    def __init__(self, api, stories, access, admin_ids=(), username=""):
+    def __init__(self, api, stories, access, admin_ids=(), username="", pilot_audio=None):
         self.api = api
         self.access = access
+        admin_ids = tuple(admin_ids)
         self.admin_ids = frozenset(admin_ids)
         self.activity = Activity(access.db) if self.admin_ids else None
         self.personal = Personal(access)
         self.stories = {**stories, **self.personal.stories()}
         self.username = username
         self.drafts = {}
+        self.pilot = Pilot(self, access.db, next(iter(admin_ids), None), TelegramError, pilot_audio)
 
-    def show(self, chat, text, rows, message=None):
+    def show(self, chat, text, rows, message=None, *, preview=None):
         keyboard = {"inline_keyboard": rows}
+        options = {"link_preview_options": {"is_disabled": not preview}} if preview is not None else {}
         if message is not None:
             try:
-                self.api.call("editMessageText", chat_id=chat, message_id=message, text=text, reply_markup=keyboard)
+                self.api.call("editMessageText", chat_id=chat, message_id=message, text=text, reply_markup=keyboard, **options)
                 return
             except TelegramError as error:
                 if "message is not modified" in str(error).lower():
                     return
                 if error.code != 400:
                     raise
-        self.api.call("sendMessage", chat_id=chat, text=text, reply_markup=keyboard, protect_content=True)
+        self.api.call("sendMessage", chat_id=chat, text=text, reply_markup=keyboard, protect_content=True, **options)
 
     def home(self, chat, user, message=None, *, unavailable=False, choose=False):
         routes = [route for route in self.access.routes(user) if route in self.stories]
@@ -278,6 +282,8 @@ class Bot:
                 [button("Создать личную историю", "author:new")],
                 [button("Мои истории", "author:list:0")],
             ]
+            if chat == self.pilot.owner:
+                rows.append([pilot_key("Ответы на историю Вани", "inbox", 0)])
             for uid, name, username in users[:USERS_PER_PAGE]:
                 label = f"{name} · @{username}" if name and username else name or (f"@{username}" if username else str(uid))
                 rows.append([button(label[:64], f"admin:user:{uid}:0")])
@@ -599,13 +605,17 @@ class Bot:
         if chat["type"] != "private":
             return
         user = message["from"]["id"]
+        text = message.get("text") or ""
+        if not text.startswith("/") and self.pilot.receive(message):
+            return
         if message.get("photo"):
             return self.share_photo(message)
-        text = message.get("text") or ""
         parts = text.split(maxsplit=1)
         if not parts:
             return
         command = parts[0].split("@", 1)[0].lower()
+        if command == "/vanya" or (command == "/start" and len(parts) == 2 and parts[1] == "vanya"):
+            return self.pilot.intro(user)
         if command in ("/start", "/menu", "/tasks"):
             self.personal.activate_known(user)
         if command == "/cancel" and user in self.drafts:
@@ -637,6 +647,7 @@ class Bot:
                     "Текст сообщений, выбранные варианты ответов и переходы по внешним ссылкам "
                     "в журнале не сохраняются."
                 )
+            text += " Добровольные ответы на историю Вани хранятся отдельно и доступны только её автору."
             self.show(chat["id"], text, [])
             return
         if command == "/start" and len(parts) == 2:
@@ -665,6 +676,8 @@ class Bot:
             return
         user = query["from"]["id"]
         data = query.get("data") or ""
+        if data.startswith("pilot:"):
+            return self.pilot.callback(query, user, data, msg["message_id"])
         if data.startswith("author:"):
             if user not in self.admin_ids:
                 self.ack(query, text="Админка недоступна.")
@@ -752,6 +765,7 @@ def main():
     commands.add_parser("check", help="проверить файл историй и вложения")
     run = commands.add_parser("run", help="запустить бота")
     run.add_argument("--admin-id", type=int, action="append", default=[], help="Telegram ID администратора")
+    run.add_argument("--pilot-audio", type=Path, help="локальный MP3 или M4A для общей истории")
     invite = commands.add_parser("invite", help="создать одноразовую ссылку на личную историю")
     invite.add_argument("route", help="ID раздела из stories.json")
     invite.add_argument("--username", help="имя бота без @")
@@ -771,11 +785,16 @@ def main():
             print(f"https://t.me/{username}?start={token}")
             return
         require(all(0 < uid < 2**52 for uid in args.admin_id), "Введите действительный Telegram ID администратора.")
+        audio = None
+        if args.pilot_audio:
+            audio = args.pilot_audio.resolve()
+            require(audio.suffix.lower() in (".mp3", ".m4a") and audio.is_file() and
+                    0 < audio.stat().st_size <= 50_000_000, "Укажите файл MP3 или M4A размером до 50 МБ.")
         token = os.environ.get("BOT_TOKEN") or getpass.getpass("Токен от BotFather (ввод скрыт): ")
         api = Telegram(token)
         user = api.call("getMe")
         print(f'Бот запущен: https://t.me/{user["username"]}', flush=True)
-        Bot(api, stories, Access(args.db), args.admin_id, user["username"]).run()
+        Bot(api, stories, Access(args.db), args.admin_id, user["username"], audio).run()
     except KeyboardInterrupt:
         print("\nБот остановлен.")
     except (ValueError, OSError, sqlite3.Error) as error:
