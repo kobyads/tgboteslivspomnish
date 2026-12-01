@@ -56,11 +56,11 @@ function pager(path, data, filters = {}) {
 
 function userTable(items) {
   if (!items.length) return empty("Пользователей пока нет.");
-  return `<div class="table-wrap"><table><thead><tr><th>Пользователь</th><th>Telegram ID</th><th>Первый визит</th></tr></thead><tbody>
+  return `<div class="table-wrap"><table><thead><tr><th>Пользователь</th><th>Telegram ID</th><th>Первый запуск</th></tr></thead><tbody>
     ${items.map((user) => `<tr>
       <td><a href="#/users/${user.user_id}">${escape(user.name || user.username || "Без имени")}</a>
         ${user.username ? `<span class="secondary">@${escape(user.username)}</span>` : ""}</td>
-      <td class="mono">${user.user_id}</td><td class="mono">${date(user.first_seen)}</td>
+      <td class="mono">${user.user_id}</td><td class="mono">${user.first_start ? date(user.first_start) : "Нет записи"}</td>
     </tr>`).join("")}</tbody></table></div>`;
 }
 
@@ -68,7 +68,7 @@ async function overview() {
   const [data, users] = await Promise.all([api("/api/overview"), api("/api/users")]);
   document.querySelector("#bot-handle").textContent = "@" + data.username;
   const tiles = [
-    ["users", "Пользователи", "/users"], ["stories", "Личные истории", "/stories"],
+    ["users", "Запускали бота", "/users"], ["stories", "Личные истории", "/stories"],
     ["replies", "Ответы друзей", "/replies"], ["tasks", "Открытые задания", "/stories"],
   ];
   return head("Админка бота", "", '<a class="button" href="#/stories/new">Создать историю</a>') +
@@ -97,7 +97,7 @@ async function profile(uid, params) {
       `${user.username ? "@" + user.username + " · " : ""}Telegram ID ${user.user_id}`,
       `<a class="button" href="#/stories/new?user=${uid}">Создать историю</a>`) +
     `<section class="panel"><div class="panel-head"><div><h2>Действия и варианты ответов</h2>
-      <p>Первый визит · ${date(user.first_seen)}</p></div>
+      <p>Первый запуск · ${user.first_start ? date(user.first_start) : "Нет записи"}</p></div>
       <a class="button subtle" href="#/replies?user=${uid}">Сообщения Ване (${data.replies})</a></div>
     ${events.items.length ? `<div class="table-wrap"><table><thead><tr><th>Действие</th><th>Время</th></tr></thead><tbody>
       ${events.items.map((row) => `<tr><td>${escape(row.description)}</td><td class="mono">${date(row.occurred_at)}</td></tr>`).join("")}

@@ -1,5 +1,6 @@
-"""Локальная веб-админка, которая использует базу запущенного бота."""
+"""Локальная веб-админка, которая использует SQLite-базу бота."""
 
+import argparse
 from contextlib import closing, contextmanager
 from hmac import compare_digest
 from http.cookies import CookieError, SimpleCookie
@@ -9,7 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
@@ -21,6 +22,11 @@ PAGE_SIZE = 12
 ROUTE = r"story-[0-9a-f]{16}"
 COOKIE = "keepsake_admin"
 REPLY_LABELS = {"feedback": "Первое воспоминание", "memory": "Знакомство", "song": "Трек"}
+USER_FIELDS = """
+    u.user_id, u.name, u.username, u.first_seen,
+    (SELECT MIN(occurred_at) FROM activity_events
+     WHERE user_id = u.user_id AND description LIKE 'Запустил бота%') AS first_start
+"""
 
 
 class AdminError(Exception):
@@ -58,7 +64,8 @@ class Dashboard:
         with self.connect() as db:
             if path == "/api/overview":
                 counts = db.execute("""
-                    SELECT (SELECT count(*) FROM activity_users) AS users,
+                    SELECT (SELECT count(DISTINCT user_id) FROM activity_events
+                            WHERE description LIKE 'Запустил бота%') AS users,
                            (SELECT count(*) FROM personal_stories WHERE owner_id = ?) AS stories,
                            (SELECT count(*) FROM pilot_replies WHERE owner_id = ?) AS replies,
                            (SELECT count(*) FROM personal_tasks t JOIN personal_stories s ON s.route = t.route
@@ -66,12 +73,13 @@ class Dashboard:
                 """, (self.owner, self.owner, self.owner)).fetchone()
                 return {"counts": dict(counts), "pilot": self.invite("vanya"), "username": self.username}
             if path == "/api/users":
-                term = query.get("q", [""])[0].strip().lower().lstrip("@")[:100]
-                return self.list(db, """
-                    SELECT user_id, name, username, first_seen FROM activity_users
-                    WHERE instr(lower(name), ?) OR instr(lower(username), ?) OR instr(CAST(user_id AS TEXT), ?)
-                    ORDER BY first_seen DESC, user_id DESC
-                """, (term, term, term), page) if term.isascii() else self.search_names(db, term, page)
+                term = query.get("q", [""])[0].strip().lstrip("@").casefold()[:100]
+                db.create_function("fold", 1, str.casefold)
+                return self.list(db, f"""
+                    SELECT {USER_FIELDS} FROM activity_users u
+                    WHERE instr(fold(u.name), ?) OR instr(fold(u.username), ?) OR instr(CAST(u.user_id AS TEXT), ?)
+                    ORDER BY COALESCE(first_start, u.first_seen) DESC, u.user_id DESC
+                """, (term, term, term), page)
             if path == "/api/stories":
                 result = self.list(db, """
                     SELECT s.route, s.story, i.intended_user, i.claimed_by,
@@ -95,8 +103,8 @@ class Dashboard:
                 return result
             if match := re.fullmatch(r"/api/users/([0-9]{1,16})", path):
                 uid = int(match[1])
-                row = db.execute("""
-                    SELECT user_id, name, username, first_seen FROM activity_users WHERE user_id = ?
+                row = db.execute(f"""
+                    SELECT {USER_FIELDS} FROM activity_users u WHERE u.user_id = ?
                 """, (uid,)).fetchone()
                 if not row:
                     raise AdminError(404, "Пользователь не найден.")
@@ -124,13 +132,6 @@ class Dashboard:
                 return {"story": json.loads(row["story"]), "invite": self.invite(row["invite"]),
                         "intended_user": row["intended_user"], "claimed_by": row["claimed_by"], "tasks": tasks}
         raise AdminError(404, "Страница не найдена.")
-
-    def search_names(self, db, term, page):
-        db.create_function("fold", 1, str.casefold)
-        return self.list(db, """
-            SELECT user_id, name, username, first_seen FROM activity_users
-            WHERE instr(fold(name), ?) ORDER BY first_seen DESC, user_id DESC
-        """, (term.casefold(),), page)
 
     def write(self, path, fields):
         access = self.access_type(self.path)
@@ -275,3 +276,37 @@ def serve(path, owner, username, access_type, *, open_browser=True):
         finally:
             server.shutdown()
             thread.join()
+
+
+def main():
+    from bot import Access, Bot, ROOT, USERNAME, valid_id
+
+    parser = argparse.ArgumentParser(description="Запустить сайт админки отдельно от бота.")
+    parser.add_argument("--db", type=Path, default=ROOT / "access.sqlite3", help="путь к базе бота")
+    parser.add_argument("--admin-id", help="твой числовой Telegram ID")
+    parser.add_argument("--bot-username", default="for_you_app", help="имя бота без @")
+    parser.add_argument("--no-browser", action="store_true", help="только показать ссылку на сайт")
+    args = parser.parse_args()
+    try:
+        owner = args.admin_id or input("Твой числовой Telegram ID (команда /id у бота): ").strip()
+        if not valid_id(owner):
+            parser.error("Введи числовой Telegram ID своего аккаунта.")
+        if not USERNAME.fullmatch(args.bot_username):
+            parser.error("Укажи имя бота без @.")
+        path = args.db.resolve()
+        access = Access(path)
+        with closing(access.db):
+            Bot(None, {}, access, [int(owner)], args.bot_username)
+        print(f"База бота: {path}", flush=True)
+        with serve(path, int(owner), args.bot_username, Access, open_browser=not args.no_browser) as link:
+            if args.no_browser:
+                print(f"Веб-админка: {link}", flush=True)
+            Event().wait()
+    except KeyboardInterrupt:
+        print("\nВеб-админка остановлена.")
+    except (OSError, sqlite3.Error) as error:
+        parser.exit(1, f"Не удалось открыть веб-админку. {error}\n")
+
+
+if __name__ == "__main__":
+    main()

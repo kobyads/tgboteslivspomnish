@@ -744,16 +744,14 @@ class Bot:
         offset = 0
         while True:
             try:
-                if web_admin:
-                    self.refresh_stories()
-                    for task_id, user_id in self.personal.pending_notifications():
-                        self.deliver_task(user_id, task_id)
+                self.refresh_stories()
+                for task_id, user_id in self.personal.pending_notifications():
+                    self.deliver_task(user_id, task_id)
                 updates = self.api.call(
                     "getUpdates", offset=offset, timeout=5 if web_admin else 25,
                     allowed_updates=["message", "callback_query"],
                 )
-                if web_admin:
-                    self.refresh_stories()
+                self.refresh_stories()
             except TelegramError as error:
                 if error.code in (401, 404):
                     raise ValueError("Telegram не принял токен.") from None
