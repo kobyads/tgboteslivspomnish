@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Админка · Если вспомнишь</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#/">
+        <span class="brand-mark" aria-hidden="true">✷</span>
+        <span><strong>Если вспомнишь</strong><small>Админка бота</small></span>
+      </a>
+      <nav aria-label="Разделы админки">
+        <a href="#/" data-section="overview"><span aria-hidden="true">◫</span>Обзор</a>
+        <a href="#/users" data-section="users"><span aria-hidden="true">♙</span>Пользователи</a>
+        <a href="#/stories" data-section="stories"><span aria-hidden="true">▤</span>Личные истории</a>
+        <a href="#/replies" data-section="replies"><span aria-hidden="true">◌</span>Ответы друзей</a>
+      </nav>
+      <div class="sidebar-foot">
+        <span class="local-dot" aria-hidden="true"></span>
+        <span id="bot-handle">Локальная админка</span>
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar"><span id="crumb">Обзор</span><button id="refresh" class="button subtle" type="button">Обновить</button></header>
+      <main id="view" aria-busy="true"><p class="empty">Загрузка…</p></main>
+      <div id="toast" class="toast" role="status" hidden></div>
+    </div>
+  </div>
+</body>
+</html>

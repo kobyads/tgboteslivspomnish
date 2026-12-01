@@ -96,10 +96,7 @@ class Pilot:
         """)
 
     def intro(self, user, message=None):
-        text = f"Если вспомнишь\n\n{INTRO}"
-        if self.bot.activity:
-            text += "\n\nБот сохраняет действия в главах. Подробнее — /privacy."
-        self.bot.show(user, text, [
+        self.bot.show(user, f"Если вспомнишь\n\n{INTRO}", [
             [key("Написать Ване", "feedback"), key("Дальше", "ideas")],
         ], message)
         return "Открыл историю Вани"
@@ -111,12 +108,12 @@ class Pilot:
             self.bot.show(user, f"Чем меня можно вытащить из дома\n\n{IDEA_INTRO}", rows, message)
         elif action == "aside":
             rows = [[key(label, "joke", index)] for index, (label, _) in enumerate(JOKES)]
-            rows.append([key("Пропустить", "secret")])
+            rows.append([key("Пропустить", "skip-joke")])
             self.bot.show(user, "Мимо\n\nКак думаешь, что у меня получалось нелепее всего?", rows, message)
         elif action == "secret":
             self.bot.show(user, "Только мы знаем это\n\nНаше знакомство началось в интернете. "
                           "Помнишь как? Можно написать, где мы пересеклись или о чём заговорили. Хоть одним словом.", [
-                              [key("Рассказать Ване", "memory"), key("Пропустить", "track")],
+                              [key("Рассказать Ване", "memory"), key("Пропустить", "skip-memory")],
                           ], message)
         elif action == "track":
             self.track(user)
@@ -129,7 +126,14 @@ class Pilot:
                           ], message)
         elif action == "close":
             self.bot.show(user, "Спасибо, что заглянул. Увидимся, если вспомнишь.", [], message)
-        return "Открыл главу истории Вани"
+        return {
+            "ideas": "Открыл список идей Вани",
+            "aside": "Открыл главу «Мимо»",
+            "secret": "Открыл главу «Только мы знаем это»",
+            "track": "Открыл главу «Включи по дороге»",
+            "ending": "Открыл главу «Напоследок»",
+            "close": "Нажал «На сегодня хватит»",
+        }[action]
 
     def track(self, user):
         text = f"Включи по дороге\n\nМой трек для этой истории — «{TRACK_TITLE}» — {TRACK_ARTIST}. "
@@ -258,14 +262,18 @@ class Pilot:
             self.inbox(user, number, message)
         elif action in REPLIES:
             self.prompt(user, action)
+            return f'Открыл форму ответа · {REPLIES[action][0]}'
+        elif action in ("skip-joke", "skip-memory"):
+            self.open(user, "secret" if action == "skip-joke" else "track", message)
+            return "Пропустил вопрос в «Мимо»" if action == "skip-joke" else "Пропустил вопрос о знакомстве"
         elif action in ("ideas", "aside", "secret", "track", "ending", "close"):
             return self.open(user, action, message)
         elif action == "joke" and 0 <= number < len(JOKES):
             self.bot.show(user, JOKES[number][1], [[key("Дальше", "secret")]], message)
-            return "Открыл ответ в главе «Мимо»"
+            return f'Ответил «{JOKES[number][0]}» · Мимо'
         elif action == "idea" and 0 <= number < len(IDEAS):
             self.idea(user, number, message=message)
-            return "Открыл идею занятия"
+            return f'Открыл идею «{IDEAS[number][1]}»'
         elif action in ("save-idea", "save-final") and 0 <= number < len(IDEAS):
             with self.db:
                 self.db.execute("""
@@ -274,11 +282,14 @@ class Pilot:
                 """, (user, number))
             rows = [] if action == "save-final" else [[key("Дальше", "aside")]]
             self.bot.show(user, GOODBYE, rows)
-            return "Забрал идею занятия"
+            return f'Нажал «Заберу идею» · {IDEAS[number][1]}'
         elif action in ("final", "other-idea", "other-final", "reset-idea", "reset-final"):
             if action.startswith("reset-"):
                 with self.db:
                     self.db.execute("DELETE FROM pilot_idea_seen WHERE user_id = ?", (user,))
             final = action in ("final", "other-final", "reset-final")
             self.next_idea(user, final, message, prefer_saved=action == "final")
-            return "Открыл идею занятия"
+            return {"final": "Выбрал занятие в финале", "other-idea": "Нажал «Дай другую»",
+                    "other-final": "Нажал «Дай другую» в финале",
+                    "reset-idea": "Начал просмотр идей заново",
+                    "reset-final": "Начал просмотр идей заново в финале"}[action]

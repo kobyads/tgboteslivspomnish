@@ -34,6 +34,11 @@ class Personal:
             CREATE INDEX IF NOT EXISTS personal_tasks_by_route
                 ON personal_tasks (route, id);
 
+            CREATE TABLE IF NOT EXISTS personal_delivery_attempts (
+                task_id INTEGER PRIMARY KEY,
+                attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
             CREATE TABLE IF NOT EXISTS personal_photo_requests (
                 user_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
@@ -122,6 +127,23 @@ class Personal:
         with self.db:
             self.db.execute("""
                 UPDATE personal_tasks SET notified_at = CURRENT_TIMESTAMP WHERE id = ?
+            """, (task_id,))
+
+    def pending_notifications(self):
+        return self.db.execute("""
+            SELECT t.id, i.claimed_by FROM personal_tasks t
+            JOIN invitations i ON i.route = t.route
+            LEFT JOIN personal_delivery_attempts d ON d.task_id = t.id
+            WHERE t.notified_at IS NULL AND t.completed_at IS NULL AND i.claimed_by IS NOT NULL
+                AND (d.attempted_at IS NULL OR d.attempted_at < datetime('now', '-5 minutes'))
+            ORDER BY t.id LIMIT ?
+        """, (PAGE_SIZE,)).fetchall()
+
+    def attempted(self, task_id):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO personal_delivery_attempts (task_id) VALUES (?)
+                ON CONFLICT (task_id) DO UPDATE SET attempted_at = CURRENT_TIMESTAMP
             """, (task_id,))
 
     def complete(self, task_id):

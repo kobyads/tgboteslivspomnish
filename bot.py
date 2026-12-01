@@ -28,8 +28,7 @@ TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+\Z")
 USERNAME = re.compile(r"[A-Za-z0-9_]{5,32}\Z")
 BACK = ("← К главам", "menu")
 ADMIN_CALLBACK = re.compile(r"admin:(?:list:([0-9]{1,6})|user:([0-9]{1,16}):([0-9]{1,6}))\Z")
-TASK_CALLBACK = re.compile(r"task:(list|open|done|photo):([0-9]{1,19})\Z")
-ACTIVITY_NOTICE = "Бот сохраняет действия в главах. Подробнее — /privacy."
+TASK_CALLBACK = re.compile(r"task:(list|open|done|keep|photo):([0-9]{1,19})\Z")
 
 
 class TelegramError(Exception):
@@ -239,6 +238,7 @@ class Bot:
         self.stories = {**stories, **self.personal.stories()}
         self.username = username
         self.drafts = {}
+        self.external_version = None
         self.pilot = Pilot(self, access.db, next(iter(admin_ids), None), TelegramError, pilot_audio)
 
     def show(self, chat, text, rows, message=None, *, preview=None):
@@ -271,8 +271,6 @@ class Bot:
             text = "Какую историю открыть?"
         else:
             text = "Здесь хранятся личные истории. Открой свою ссылку-приглашение или загляни в пример."
-        if self.activity:
-            text += f"\n\n{ACTIVITY_NOTICE}"
         self.show(chat, text, rows, message)
 
     def admin(self, chat, user_id=None, page=0, message=None):
@@ -410,6 +408,7 @@ class Bot:
                 break
 
     def deliver_task(self, user, task_id):
+        self.personal.attempted(task_id)
         try:
             self.task_view(user, task_id)
         except TelegramError:
@@ -427,6 +426,8 @@ class Bot:
 
     def task_view(self, user, task_id, message=None):
         route, _, author, body, days, due, completed = self.personal.task(task_id)
+        if route not in self.stories:
+            self.stories.update(self.personal.stories())
         if due is None:
             self.personal.due(task_id, days)
             due = self.personal.task(task_id)[5]
@@ -437,7 +438,7 @@ class Bot:
             text += "\n✓ Отмечено как выполненное"
         else:
             rows.append([button("Готово", f"task:done:{task_id}"),
-                         button("Оставлю фото себе", f"task:done:{task_id}")])
+                         button("Оставлю фото себе", f"task:keep:{task_id}")])
         rows.append([button("Мои задания", "task:list:0")])
         self.show(user, text, rows, message)
 
@@ -451,7 +452,7 @@ class Bot:
         if action == "list" and number <= 999999:
             self.ack(query)
             self.list_tasks(user, number, message)
-            return
+            return "Открыл список заданий"
         task = self.personal.task(number) if 0 < number < 2**63 else None
         if not task or task[0] not in self.access.routes(user):
             self.ack(query, text="Это задание недоступно.")
@@ -468,11 +469,13 @@ class Bot:
                 reply_markup={"force_reply": True}, protect_content=True,
             )
             self.personal.request_photo(user, prompt["message_id"], number)
-        elif action in ("open", "done"):
-            if action == "done":
+            return "Нажал «Отправить фото автору»"
+        elif action in ("open", "done", "keep"):
+            if action != "open":
                 self.personal.complete(number)
             self.task_view(user, number, message)
-            return "Выполнил задание" if action == "done" else "Открыл задание"
+            return {"open": "Открыл задание", "done": "Нажал «Готово»",
+                    "keep": "Нажал «Оставлю фото себе»"}[action]
 
     def share_photo(self, message):
         user = message["from"]["id"]
@@ -512,8 +515,6 @@ class Bot:
                 rows.append([button("Мои задания", "task:list:0")])
             rows.append([button("← Все истории", "home")])
             text = f'{story["title"]}\n\n{story["intro"]}'
-            if self.activity:
-                text += f"\n\n{ACTIVITY_NOTICE}"
             self.show(chat, text, rows, message)
             return f'Открыл историю · {story["title"]}'
         if index is None or not 0 <= index < len(cards):
@@ -552,14 +553,16 @@ class Bot:
                 note = riddle["choices"][choice]["reply"]
                 if choice == riddle["answer"]:
                     self.card(chat, route, index, card, key, message, prefix=note)
-                    return f"Решил загадку · {chapter}"
+                    return f'Ответил «{riddle["choices"][choice]["label"]}» · {chapter}'
             text = "\n\n".join(filter(None, (card["title"], riddle["teaser"], riddle["prompt"], note)))
             rows = [[key(option["label"], "answer", index, i)] for i, option in enumerate(riddle["choices"])]
             if action != "hint":
                 rows.append([key("💡 Подсказка", "hint", index)])
             rows.append([key("Пропустить и открыть", "reveal", index)])
             self.show(chat, text, rows + [back], message)
-            descriptions = {"open": "Открыл загадку", "hint": "Взял подсказку", "answer": "Попробовал решить загадку"}
+            descriptions = {"open": "Открыл загадку", "hint": "Взял подсказку"}
+            if action == "answer":
+                return f'Ответил «{riddle["choices"][choice]["label"]}» · {chapter}'
             return f"{descriptions[action]} · {chapter}"
 
         if action == "reflect" and reflection:
@@ -573,7 +576,7 @@ class Bot:
             label = "Пропустить вопрос" if choice is None else "← К письму"
             target = "skip_reflection" if choice is None else "reveal"
             self.show(chat, text, rows + [[key(label, target, index)], back], message)
-            event = "Открыл финальный вопрос" if choice is None else "Выбрал финал"
+            event = "Открыл финальный вопрос" if choice is None else f'Выбрал «{reflection["choices"][choice]["label"]}»'
             return f"{event} · {chapter}"
         if action in ("open", "reveal") or (action == "skip_reflection" and reflection):
             self.card(chat, route, index, card, key, message)
@@ -615,7 +618,8 @@ class Bot:
             return
         command = parts[0].split("@", 1)[0].lower()
         if command == "/vanya" or (command == "/start" and len(parts) == 2 and parts[1] == "vanya"):
-            return self.pilot.intro(user)
+            self.pilot.intro(user)
+            return "Запустил бота · История Вани" if command == "/start" else "Открыл историю Вани"
         if command in ("/start", "/menu", "/tasks"):
             self.personal.activate_known(user)
         if command == "/cancel" and user in self.drafts:
@@ -628,7 +632,7 @@ class Bot:
         if command == "/tasks":
             self.pending_tasks(user)
             self.list_tasks(user)
-            return
+            return "Открыл список заданий"
         if command == "/id":
             self.show(chat["id"], f"Твой Telegram ID — {user}", [])
             return
@@ -643,9 +647,8 @@ class Bot:
             text += " Фото из задания отправляется автору только после кнопки «Отправить фото» и ответа на сообщение бота."
             if self.activity:
                 text += (
-                    " Владелец также видит имя, username, время и действия в главах. "
-                    "Текст сообщений, выбранные варианты ответов и переходы по внешним ссылкам "
-                    "в журнале не сохраняются."
+                    " Владелец также видит имя, username, время, действия в главах и выбранные варианты ответов. "
+                    "Переписка вне вопросов бота и переходы по внешним ссылкам в журнал не попадают."
                 )
             text += " Добровольные ответы на историю Вани хранятся отдельно и доступны только её автору."
             self.show(chat["id"], text, [])
@@ -703,7 +706,7 @@ class Bot:
         if data == "home":
             self.ack(query)
             self.home(chat["id"], user, msg["message_id"], choose=True)
-            return
+            return "Открыл меню историй"
         parts = data.split("|")
         route = parts[0]
         if route not in self.stories or (route != "demo" and route not in self.access.routes(user)):
@@ -731,13 +734,26 @@ class Bot:
                     self.activity.record(payload["from"], update["update_id"], event)
                 return
 
-    def run(self):
+    def refresh_stories(self):
+        version = self.access.db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self.external_version:
+            self.stories.update(self.personal.stories())
+            self.external_version = version
+
+    def run(self, web_admin=False):
         offset = 0
         while True:
             try:
+                if web_admin:
+                    self.refresh_stories()
+                    for task_id, user_id in self.personal.pending_notifications():
+                        self.deliver_task(user_id, task_id)
                 updates = self.api.call(
-                    "getUpdates", offset=offset, timeout=25, allowed_updates=["message", "callback_query"],
+                    "getUpdates", offset=offset, timeout=5 if web_admin else 25,
+                    allowed_updates=["message", "callback_query"],
                 )
+                if web_admin:
+                    self.refresh_stories()
             except TelegramError as error:
                 if error.code in (401, 404):
                     raise ValueError("Telegram не принял токен.") from None
@@ -765,6 +781,7 @@ def main():
     commands.add_parser("check", help="проверить файл историй и вложения")
     run = commands.add_parser("run", help="запустить бота")
     run.add_argument("--admin-id", type=int, action="append", default=[], help="Telegram ID администратора")
+    run.add_argument("--web-admin", action="store_true", help="открыть локальную веб-админку")
     run.add_argument("--pilot-audio", type=Path, help="локальный MP3 или M4A для общей истории")
     invite = commands.add_parser("invite", help="создать одноразовую ссылку на личную историю")
     invite.add_argument("route", help="ID раздела из stories.json")
@@ -784,6 +801,10 @@ def main():
             token = Access(args.db).create(args.route, args.user_id)
             print(f"https://t.me/{username}?start={token}")
             return
+        if args.web_admin and not args.admin_id:
+            owner = input("Твой числовой Telegram ID (команда /id у бота): ").strip()
+            require(valid_id(owner), "Введите действительный Telegram ID администратора.")
+            args.admin_id.append(int(owner))
         require(all(0 < uid < 2**52 for uid in args.admin_id), "Введите действительный Telegram ID администратора.")
         audio = None
         if args.pilot_audio:
@@ -794,7 +815,14 @@ def main():
         api = Telegram(token)
         user = api.call("getMe")
         print(f'Бот запущен: https://t.me/{user["username"]}', flush=True)
-        Bot(api, stories, Access(args.db), args.admin_id, user["username"], audio).run()
+        bot = Bot(api, stories, Access(args.db), args.admin_id, user["username"], audio)
+        if args.web_admin:
+            from admin_web import serve
+
+            with serve(args.db, args.admin_id[0], user["username"], Access):
+                bot.run(web_admin=True)
+        else:
+            bot.run()
     except KeyboardInterrupt:
         print("\nБот остановлен.")
     except (ValueError, OSError, sqlite3.Error) as error:
